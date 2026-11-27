@@ -316,7 +316,8 @@ function entrySignal(b: Book, curve: Curve): boolean {
 function decide(marks: Map<string, Mark>, touched: string[]): Order[] {
   const orders: Order[] = [];
   if (hello === null) return orders;
-  const maxOrders = Math.max(0, Math.min(hello.caps.max_orders_per_batch, 16));
+  const cap = hello.caps.max_orders_per_batch;
+  const maxOrders = Math.max(0, Math.min(Number.isFinite(cap) ? Math.floor(cap) : 0, 16));
   let free = cash - txFee * BigInt(pending.size);
   for (const p of pending.values()) if (p.side === 'buy') free -= p.amount;
 
