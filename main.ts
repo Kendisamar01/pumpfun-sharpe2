@@ -25,6 +25,7 @@ interface Tick {
   price: number;
   sol: number;
   buy: boolean;
+  user: string;
 }
 
 interface Curve {
@@ -43,6 +44,7 @@ interface Book {
   cooldown: number;
   committed: bigint;
   exiting: boolean;
+  entries: number;
 }
 
 interface Pending {
@@ -60,18 +62,20 @@ interface Order {
   token_amount?: string;
 }
 
-const STAKE = 20_000_000n;
+const STAKE = 100_000_000n;
 const MIN_BUY = 10_000_000n;
-const TP = 0.03;
-const SL = -0.02;
-const MAX_HOLD = 300;
+const TP = 0.15;
+const SL = -0.35;
 const COOLDOWN = 100;
 const MIN_AGE = 60;
 const LOOKBACK = 250;
-const DD_MIN = 0.02;
-const DD_MAX = 0.2;
+const WINDOW = 30;
+const MIN_TRADES = 6;
+const MIN_BUYS = 3;
 const MIN_REAL = 1_000_000_000n;
-const MAX_EXPOSURE = 600_000_000n;
+const MAX_REAL = 60_000_000_000n;
+const MAX_EXPOSURE = 2_000_000_000n;
+const MAX_ENTRIES = 1;
 
 let hello: Hello | null = null;
 let cash = 0n;
@@ -83,7 +87,6 @@ const positions = new Map<string, { tokens: bigint; cost: bigint }>();
 const pending = new Map<string, Pending>();
 const books = new Map<string, Book>();
 const curves = new Map<string, Curve>();
-const dbg = { batches: 0, touched: 0, busy: 0, cooldown: 0, age: 0, ticks: 0, lastbuy: 0, dd: 0, flow: 0, real: 0, size: 0, cash: 0, orders: 0 };
 
 function obj(v: unknown): Obj | null {
   return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Obj) : null;
@@ -109,7 +112,7 @@ function str(v: unknown): string {
 function bookOf(mint: string): Book {
   let b = books.get(mint);
   if (b === undefined) {
-    b = { created: -1, complete: false, trades: [], entry: -1, cooldown: -1, committed: 0n, exiting: false };
+    b = { created: -1, complete: false, trades: [], entry: -1, cooldown: -1, committed: 0n, exiting: false, entries: 0 };
     books.set(mint, b);
   }
   return b;
@@ -127,7 +130,7 @@ function sellValue(m: Mark, tokens: bigint): bigint {
   return q > fee ? q - fee - txFee : 0n;
 }
 
-function buyCap(m: { rq: bigint }): bigint {
+function buyCap(m: Mark): bigint {
   return (m.rq * BigInt(hello?.caps.max_order_bps_of_real_reserve ?? 100)) / 10000n;
 }
 
@@ -141,7 +144,7 @@ function committedCount(): number {
 function exposure(): bigint {
   let total = 0n;
   for (const p of positions.values()) total += p.cost;
-  for (const o of pending.values()) if (o.side === 'buy') total += o.amount;
+  for (const p of pending.values()) if (p.side === 'buy') total += p.amount;
   return total;
 }
 
@@ -225,11 +228,9 @@ function absorbMarks(raw: unknown): Map<string, Mark> {
       vq: big(m.virtual_quote_reserves),
       rt: big(m.real_token_reserves),
       rq: big(m.real_quote_reserves),
-      complete: false,
+      complete: curves.get(mint)?.complete ?? false,
     };
     out.set(mint, { mint, ...curve });
-    const old = curves.get(mint);
-    if (old !== undefined) curve.complete = old.complete;
     curves.set(mint, curve);
   }
   return out;
@@ -271,15 +272,45 @@ function absorbEvents(raw: unknown): string[] {
       vq,
       rt: big(e.real_token_reserves),
       rq: big(e.real_quote_reserves),
-      complete: false,
+      complete: curves.get(mint)?.complete ?? false,
     });
     const price = vt > 0n ? Number(vq) / Number(vt) : 0;
-    const sol = Number(big(e.sol_amount));
-    b.trades.push({ slot: num(e.slot), price, sol, buy: e.is_buy === true });
+    b.trades.push({ slot: num(e.slot), price, sol: Number(big(e.sol_amount)), buy: e.is_buy === true, user: str(e.user) });
     if (b.trades.length > LOOKBACK) b.trades.splice(0, b.trades.length - LOOKBACK);
     if (!touched.includes(mint)) touched.push(mint);
   }
   return touched;
+}
+
+function entrySignal(b: Book, curve: Curve): boolean {
+  if (b.complete || curve.complete || slot < b.cooldown || b.entries >= MAX_ENTRIES) return false;
+  if (b.created >= 0 && slot - b.created < MIN_AGE) return false;
+  if (curve.rq < MIN_REAL || curve.rq > MAX_REAL) return false;
+  const ticks = b.trades;
+  if (ticks.length < MIN_TRADES) return false;
+  const from = slot - WINDOW;
+  const mid = slot - WINDOW / 2;
+  let buys = 0;
+  let netOld = 0;
+  let netNew = 0;
+  let start = -1;
+  let last = 0;
+  const users = new Set<string>();
+  for (const t of ticks) {
+    if (t.slot <= from) {
+      start = t.price;
+      continue;
+    }
+    if (start < 0) start = t.price;
+    if (t.slot <= mid) netOld += t.buy ? t.sol : -t.sol;
+    else netNew += t.buy ? t.sol : -t.sol;
+    if (t.buy) {
+      buys++;
+      users.add(t.user);
+    }
+    last = t.price;
+  }
+  return buys >= MIN_BUYS && users.size > 0 && start > 0 && last > 0 && netNew > 0 && netNew >= -1000 * netOld;
 }
 
 function decide(marks: Map<string, Mark>, touched: string[]): Order[] {
@@ -303,7 +334,7 @@ function decide(marks: Map<string, Mark>, touched: string[]): Order[] {
     const gain = h.cost > 0n ? Number(value - h.cost) / Number(h.cost) : 0;
     const age = b.entry >= 0 ? slot - b.entry : 999;
     const tiny = value < txFee * 3n;
-    if (gain >= TP || (gain <= SL && age > 20) || age >= MAX_HOLD || tiny) {
+    if (gain >= TP || (gain <= SL && age > 20) || tiny) {
       orders.push({ side: 'sell', client_id: `c${nextId++}`, mint, token_amount: h.tokens.toString(), max_slippage_bps: 10000 });
       b.exiting = true;
     }
@@ -318,40 +349,15 @@ function decide(marks: Map<string, Mark>, touched: string[]): Order[] {
     if (positions.has(mint) || pending.has(mint)) continue;
     let busy = false;
     for (const p of pending.values()) if (p.mint === mint) busy = true;
-    if (busy) { dbg.busy++; continue; }
+    if (busy) continue;
     const b = books.get(mint);
     const curve = curves.get(mint);
-    if (b === undefined || curve === undefined || b.complete || curve.complete || slot < b.cooldown) { dbg.cooldown++; continue; }
-    if (b.created >= 0 && slot - b.created < MIN_AGE) { dbg.age++; continue; }
-    if (b.trades.length < 6) { dbg.ticks++; continue; }
-    const ticks = b.trades;
-    const last = ticks[ticks.length - 1]!;
-    if (!last.buy) { dbg.lastbuy++; continue; }
-    let high = 0;
-    for (const t of ticks) {
-      if (slot - t.slot > LOOKBACK * 4) continue;
-      if (t.price > high) high = t.price;
-    }
-    if (high <= 0 || last.price <= 0) { dbg.dd++; continue; }
-    const dd = 1 - last.price / high;
-    if (dd < DD_MIN || dd > DD_MAX) { dbg.dd++; continue; }
-    let buys = 0;
-    let net = 0;
-    for (let i = Math.max(0, ticks.length - 6); i < ticks.length; i++) {
-      const t = ticks[i]!;
-      if (t.buy) {
-        buys++;
-        net += t.sol;
-      } else net -= t.sol;
-    }
-    if (buys < 3 || net < 0) { dbg.flow++; continue; }
-    if (curve.rq < MIN_REAL) { dbg.real++; continue; }
+    if (b === undefined || curve === undefined || !entrySignal(b, curve)) continue;
     let amount = STAKE;
     const cap = (buyCap(curve) * 95n) / 100n;
     if (amount > cap) amount = cap;
-    if (amount < MIN_BUY || amount > MAX_EXPOSURE - spent) { dbg.size++; continue; }
-    if (free < amount + txFee) { dbg.cash++; continue; }
-    dbg.orders++;
+    if (amount < MIN_BUY || amount > MAX_EXPOSURE - spent) continue;
+    if (free < amount + txFee) continue;
     orders.push({ side: 'buy', client_id: `c${nextId++}`, mint, quote_lamports: amount.toString(), max_slippage_bps: 10000 });
     free -= amount + txFee;
     spent += amount;
@@ -359,6 +365,7 @@ function decide(marks: Map<string, Mark>, touched: string[]): Order[] {
     entries++;
     b.committed = amount;
     b.entry = slot;
+    b.entries++;
   }
   return orders;
 }
@@ -366,12 +373,10 @@ function decide(marks: Map<string, Mark>, touched: string[]): Order[] {
 function handleBatch(msg: Obj): void {
   if (hello === null) return;
   slot = num(msg.slot);
-  dbg.batches++;
   absorbFills(msg.fills);
   absorbAccount(msg.account);
   const marks = absorbMarks(msg.marks);
   const touched = absorbEvents(msg.events);
-  dbg.touched += touched.length;
   const orders = decide(marks, touched);
   for (const order of orders) {
     pending.set(order.client_id, {
@@ -409,7 +414,6 @@ async function run(): Promise<void> {
         process.stdout.write(`${JSON.stringify({ type: 'reply', seq: num(m.seq), orders: [] })}\n`);
       }
     } else if (type === 'done') {
-      fs.writeFileSync('/workspace/makefun/sharpe/repo/out/debug.json', JSON.stringify(dbg));
       break;
     }
   }
